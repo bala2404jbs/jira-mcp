@@ -1,0 +1,409 @@
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { z } from "zod";
+import { jiraRequest as defaultJiraRequest, JiraRequestFn } from "../jira/client";
+import {
+    JiraIssue,
+    JiraSearchResult,
+    JiraProject,
+    JiraTransition,
+    JiraComment,
+} from "../jira/types";
+
+/**
+ * Registers all read-only JIRA tools on the MCP server.
+ * @param server  The MCP server instance.
+ * @param jiraReq Optional per-session JIRA request function (for SSE/multi-user mode).
+ *                Falls back to the default .env-based singleton when omitted.
+ */
+const getIssueSchema = {
+    issue_key: z.string().describe("The JIRA issue key, e.g. PROJ-123 or BUG-42"),
+};
+
+const searchIssuesSchema = {
+    jql: z.string().describe(
+        'JQL query string. Example: "project = \\"PROJ\\" AND status = \\"In Progress\\" ORDER BY updated DESC"'
+    ),
+    max_results: z.number().int().min(1).max(100).default(20).describe(
+        "Maximum number of results to return (1–100, default 20)"
+    ),
+    start_at: z.number().int().min(0).default(0).describe("Pagination offset (default 0)"),
+};
+
+const getProjectSchema = {
+    project_key: z.string().describe("The project key, e.g. PROJ or BUG"),
+};
+
+const getIssueCommentsSchema = {
+    issue_key: z.string().describe("The JIRA issue key, e.g. PROJ-123"),
+    max_results: z.number().int().min(1).max(100).default(50).describe(
+        "Maximum comments to return (default 50)"
+    ),
+};
+
+const getTransitionsSchema = {
+    issue_key: z.string().describe("The JIRA issue key, e.g. PROJ-123"),
+};
+
+export function registerReadTools(server: McpServer, jiraReq?: JiraRequestFn): void {
+    const jiraRequest: JiraRequestFn = jiraReq ?? defaultJiraRequest;
+    // ── get_issue ──────────────────────────────────────────────────────────────
+    server.tool(
+        "get_issue",
+        "Fetch a single JIRA issue by its key (e.g. PROJ-123). Returns summary, status, description, assignee, priority, labels, and more.",
+        getIssueSchema,
+        async ({ issue_key }) => {
+            const issue = await jiraRequest<JiraIssue>(
+                "GET",
+                `/issue/${issue_key}?expand=renderedFields`
+            );
+            const f = issue.fields;
+            return {
+                content: [
+                    {
+                        type: "text" as const,
+                        text: JSON.stringify(
+                            {
+                                key: issue.key,
+                                summary: f.summary,
+                                status: f.status?.name,
+                                issuetype: f.issuetype?.name,
+                                priority: f.priority?.name,
+                                assignee: f.assignee?.displayName ?? "Unassigned",
+                                reporter: f.reporter?.displayName,
+                                project: f.project
+                                    ? `${f.project.key} – ${f.project.name}`
+                                    : undefined,
+                                labels: f.labels,
+                                created: f.created,
+                                updated: f.updated,
+                                description: f.description,
+                            },
+                            null,
+                            2
+                        ),
+                    },
+                ],
+            };
+        }
+    );
+
+    // ── search_issues ──────────────────────────────────────────────────────────
+    server.tool(
+        "search_issues",
+        "Search JIRA issues using JQL (JIRA Query Language). Returns a list of matching issues with key details.",
+        searchIssuesSchema,
+        async ({ jql, max_results, start_at }) => {
+            const fields = [
+                "summary", "status", "issuetype", "priority",
+                "assignee", "reporter", "project", "labels", "created", "updated",
+            ];
+
+            let result: JiraSearchResult;
+            try {
+                // 1. Try newer JIRA Cloud endpoint with field filtering.
+                //    NOTE: The new /search/jql API does NOT accept `startAt`;
+                //    it uses `nextPageToken` for cursor-based pagination instead.
+                result = await jiraRequest<JiraSearchResult>("POST", "/search/jql", {
+                    jql,
+                    maxResults: max_results,
+                    fields,
+                    fieldsByKeys: true,
+                });
+            } catch (err: unknown) {
+                const httpStatus = (err as { response?: { status?: number } })?.response?.status;
+
+                if (httpStatus === 400) {
+                    // 2. If field filtering is rejected (e.g. certain JQL patterns),
+                    //    retry POST without the fields filter.
+                    result = await jiraRequest<JiraSearchResult>("POST", "/search/jql", {
+                        jql,
+                        maxResults: max_results,
+                    });
+                } else {
+                    // 3. Fall back to classic GET /search (JIRA Server/DC or older Cloud)
+                    const params = new URLSearchParams({
+                        jql,
+                        maxResults: String(max_results),
+                        startAt: String(start_at),
+                        fields: fields.join(","),
+                    });
+                    result = await jiraRequest<JiraSearchResult>("GET", `/search?${params}`);
+                }
+            }
+
+            const issues = result.issues
+                .filter((i) => i.key) // no-fields fallback may return partial objects
+                .map((i) => ({
+                    key: i.key,
+                    summary: i.fields?.summary ?? "(fields not available)",
+                    status: i.fields?.status?.name,
+                    issuetype: i.fields?.issuetype?.name,
+                    priority: i.fields?.priority?.name,
+                    assignee: i.fields?.assignee?.displayName ?? "Unassigned",
+                    updated: i.fields?.updated,
+                }));
+
+            return {
+                content: [
+                    {
+                        type: "text",
+                        text: JSON.stringify(
+                            { total: result.total ?? result.issues.length, returned: issues.length, issues },
+                            null,
+                            2
+                        ),
+                    },
+                ],
+            };
+        }
+    );
+
+    // ── get_project ────────────────────────────────────────────────────────────
+    server.tool(
+        "get_project",
+        "Get metadata for a JIRA project by its key.",
+        getProjectSchema,
+        async ({ project_key }) => {
+            const project = await jiraRequest<JiraProject>(
+                "GET",
+                `/project/${project_key}`
+            );
+            return {
+                content: [
+                    {
+                        type: "text",
+                        text: JSON.stringify(
+                            {
+                                id: project.id,
+                                key: project.key,
+                                name: project.name,
+                                type: project.projectTypeKey,
+                                description: project.description,
+                                lead: project.lead?.displayName,
+                                issue_types: project.issueTypes?.map(t => ({
+                                    id: t.id,
+                                    name: t.name,
+                                    subtask: t.subtask
+                                })),
+                            },
+                            null,
+                            2
+                        ),
+                    },
+                ],
+            };
+        }
+    );
+
+    // ── list_projects ──────────────────────────────────────────────────────────
+    server.tool(
+        "list_projects",
+        "List all JIRA projects accessible to the configured API token.",
+        {},
+        async () => {
+            const projects = await jiraRequest<JiraProject[]>("GET", "/project");
+            const list = projects.map((p) => ({
+                key: p.key,
+                name: p.name,
+                type: p.projectTypeKey,
+            }));
+            return {
+                content: [
+                    {
+                        type: "text",
+                        text: JSON.stringify({ total: list.length, projects: list }, null, 2),
+                    },
+                ],
+            };
+        }
+    );
+
+    // ── get_issue_comments ─────────────────────────────────────────────────────
+    server.tool(
+        "get_issue_comments",
+        "Retrieve all comments on a JIRA issue.",
+        getIssueCommentsSchema,
+        async ({ issue_key, max_results }) => {
+            const data = await jiraRequest<{
+                comments: JiraComment[];
+                total: number;
+            }>("GET", `/issue/${issue_key}/comment?maxResults=${max_results}`);
+
+            const comments = data.comments.map((c) => ({
+                id: c.id,
+                author: c.author.displayName,
+                created: c.created,
+                updated: c.updated,
+                body: c.body,
+            }));
+
+            return {
+                content: [
+                    {
+                        type: "text",
+                        text: JSON.stringify(
+                            { total: data.total, returned: comments.length, comments },
+                            null,
+                            2
+                        ),
+                    },
+                ],
+            };
+        }
+    );
+
+    // ── get_transitions ────────────────────────────────────────────────────────
+    server.tool(
+        "get_transitions",
+        "List all available workflow transitions for a JIRA issue. Use this before calling transition_issue to find valid transition IDs.",
+        getTransitionsSchema,
+        async ({ issue_key }) => {
+            const data = await jiraRequest<{ transitions: JiraTransition[] }>(
+                "GET",
+                `/issue/${issue_key}/transitions`
+            );
+
+            const transitions = data.transitions.map((t) => ({
+                id: t.id,
+                name: t.name,
+                to_status: t.to.name,
+                category: t.to.statusCategory.name,
+            }));
+
+            return {
+                content: [
+                    {
+                        type: "text",
+                        text: JSON.stringify({ transitions }, null, 2),
+                    },
+                ],
+            };
+        }
+    );
+
+
+    // ── find_users ─────────────────────────────────────────────────────────────
+    server.tool(
+        "find_users",
+        [
+            "Search JIRA users by name or email address.",
+            "Returns accountId, displayName, and email for each matched user.",
+            "Use the accountId to assign issues via update_issue or assign_issue.",
+            "Optionally restrict results to users who can be assigned to a specific project.",
+        ].join(" "),
+        {
+            query: z
+                .string()
+                .describe("Name or email fragment to search for, e.g. \"john\" or \"john@\""),
+            project_key: z
+                .string()
+                .optional()
+                .describe(
+                    "If provided, only return users who can be assigned to this project — " +
+                    "useful before calling assign_issue or update_issue with assignee_account_id."
+                ),
+            max_results: z
+                .number()
+                .int()
+                .min(1)
+                .max(50)
+                .default(10)
+                .describe("Maximum number of results to return (default: 10)."),
+        },
+        async ({ query, project_key, max_results }) => {
+            const endpoint = project_key
+                ? `/user/assignable/search?project=${encodeURIComponent(project_key)}&query=${encodeURIComponent(query)}&maxResults=${max_results}`
+                : `/user/search?query=${encodeURIComponent(query)}&maxResults=${max_results}`;
+
+            const users = await jiraRequest<
+                Array<{
+                    accountId: string;
+                    displayName: string;
+                    emailAddress?: string;
+                    active: boolean;
+                    accountType: string;
+                }>
+            >("GET", endpoint);
+
+            const result = users
+                .filter((u) => u.accountType === "atlassian" && u.active)
+                .map((u) => ({
+                    accountId: u.accountId,
+                    displayName: u.displayName,
+                    email: u.emailAddress ?? null,
+                }));
+
+            return {
+                content: [
+                    {
+                        type: "text" as const,
+                        text: JSON.stringify(
+                            {
+                                total: result.length,
+                                hint: "Use accountId with update_issue(assignee_account_id) or assign_issue(account_id)",
+                                users: result,
+                            },
+                            null,
+                            2
+                        ),
+                    },
+                ],
+            };
+        }
+    );
+
+    // ── get_issue_fields ───────────────────────────────────────────────────────────
+    server.tool(
+        "get_issue_fields",
+        [
+            "List all available JIRA fields with their IDs, types, and names.",
+            "Use this to discover custom field IDs (e.g. customfield_10164) needed for",
+            "the custom_fields parameter in update_issue or create_issue.",
+            "Optionally filter by a search term to narrow results.",
+        ].join(" "),
+        {
+            filter: z
+                .string()
+                .optional()
+                .describe(
+                    "Optional search term to filter by name or ID (case-insensitive). " +
+                    "e.g. \"date\", \"start\", \"customfield_10\""
+                ),
+            custom_only: z
+                .boolean()
+                .optional()
+                .default(false)
+                .describe("If true, return only custom fields (customfield_*). Default: false."),
+        },
+        async ({ filter, custom_only }) => {
+            const allFields = await jiraRequest<
+                Array<{ id: string; name: string; schema?: { type?: string } }>
+            >("GET", "/field");
+
+            let fields = allFields;
+            if (custom_only) fields = fields.filter((f) => f.id.startsWith("customfield_"));
+            if (filter) {
+                const term = filter.toLowerCase();
+                fields = fields.filter(
+                    (f) => f.name.toLowerCase().includes(term) || f.id.toLowerCase().includes(term)
+                );
+            }
+
+            const result = fields.map((f) => ({
+                id: f.id,
+                name: f.name,
+                type: f.schema?.type ?? "unknown",
+                custom: f.id.startsWith("customfield_"),
+            }));
+
+            return {
+                content: [
+                    {
+                        type: "text" as const,
+                        text: JSON.stringify({ total: result.length, fields: result }, null, 2),
+                    },
+                ],
+            };
+        }
+    );
+}

@@ -1,0 +1,40 @@
+{
+  "name": "jira-mcp",
+  "version": "1.0.0",
+  "description": "Model Context Protocol (MCP) server for reading and writing JIRA tickets",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "esbuild src/index.ts --bundle --platform=node --target=node18 --outfile=dist/index.js --external:dotenv --external:axios --external:express",
+    "type-check": "tsc --noEmit",
+    "start": "node dist/index.js",
+    "start:sse": "node dist/index.js --sse",
+    "dev": "node --require ts-node/register src/index.ts",
+    "dev:sse": "node --require ts-node/register src/index.ts --sse",
+    "clean": "rm -rf dist"
+  },
+  "keywords": [
+    "mcp",
+    "jira",
+    "atlassian",
+    "model-context-protocol"
+  ],
+  "author": "",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.6.1",
+    "axios": "^1.6.7",
+    "dotenv": "^16.4.5",
+    "express": "^5.2.1",
+    "zod": "^3.22.4"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^20.11.20",
+    "esbuild": "^0.27.3",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.3.3"
+  }
+}
