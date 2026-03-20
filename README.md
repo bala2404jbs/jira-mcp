@@ -17,6 +17,8 @@ A [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server that co
 | `get_transitions` | List available workflow transitions for an issue |
 | `find_users` | Search JIRA users by name or email |
 | `get_issue_fields` | List all available JIRA fields (including custom fields) |
+| `list_attachments` | List all attachments on an issue (name, size, type, ID) |
+| `get_attachment_content` | Download and return attachment content via authenticated proxy |
 
 ### Write Operations
 | Tool | Description |
@@ -28,6 +30,7 @@ A [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server that co
 | `transition_issue` | Move an issue through its workflow (e.g. → In Progress → Done) |
 | `assign_issue` | Assign or unassign an issue |
 | `delete_issue` | Permanently delete an issue |
+| `upload_attachment` | Upload a file to a JIRA issue (local path or base64) |
 
 ---
 
@@ -309,3 +312,37 @@ jira-mcp/
 | JIRA Server/DC (.env / stdio) | Bearer PAT | `JIRA_BASE_URL` + `JIRA_API_TOKEN` (no email) |
 
 > **Priority:** URL params always take precedence over `.env` variables. If neither is set the server returns a `401` error with a helpful message.
+
+---
+
+## Working with Attachments
+
+The MCP server acts as an **authenticated proxy** to JIRA's attachment API, solving the problem where AI assistants cannot directly access JIRA's media server.
+
+### List attachments on an issue
+```
+list_attachments(issue_key: "PROJ-123")
+```
+Returns: `id`, `filename`, `mimeType`, `size_human`, `author`, `created`.
+
+### Download attachment content
+```
+get_attachment_content(issue_key: "PROJ-123", attachment_id: "12345")
+```
+- **Text files** (`.txt`, `.csv`, `.json`, `.xml`, `.log`, `.md`, `.yaml`, `.html`) → returned as **plain text**
+- **Binary files** (images, PDFs, Office docs, etc.) → returned as **base64** string
+
+### Upload a file to an issue
+```
+# From a local file path:
+upload_attachment(issue_key: "PROJ-123", file_path: "/tmp/report.pdf")
+
+# From base64 content:
+upload_attachment(issue_key: "PROJ-123", filename: "data.csv", base64_content: "...")
+```
+
+### Example prompts
+- *"List all attachments on PROJ-123"*
+- *"Show me the content of the log file attached to PROJ-123"*
+- *"Upload /tmp/screenshot.png to PROJ-456"*
+

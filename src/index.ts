@@ -5,7 +5,13 @@ import * as http from "http";
 import * as dotenv from "dotenv";
 import { registerReadTools } from "./tools/read";
 import { registerWriteTools } from "./tools/write";
-import { createJiraClient, credsFromEnv, JiraCredentials } from "./jira/client";
+import {
+    createJiraClient,
+    createJiraDownloader,
+    createJiraUploader,
+    credsFromEnv,
+    JiraCredentials,
+} from "./jira/client";
 
 // Load .env file if present
 dotenv.config();
@@ -15,8 +21,8 @@ dotenv.config();
 /**
  * Extract JIRA credentials from URL query params.
  * Supports:
- *   ?jiraUrl=https://x.atlassian.net&jiraEmail=me@co.com&jiraToken=XXX
- *   ?jiraUrl=https://jira.co.com&jiraToken=PAT   (Server/DC — no email)
+ *   ?jiraUrl=https://x.atlassian.net&jiraEmail=me@co.com&jiraToken=XXX   (Cloud)
+ *   ?jiraUrl=https://jira.co.com&jiraToken=PAT                            (Server/DC)
  * Falls back to .env if none provided.
  */
 function credentialsFromQuery(params: URLSearchParams): JiraCredentials | null {
@@ -39,9 +45,11 @@ function createMcpServer(creds: JiraCredentials): McpServer {
     });
 
     const jiraReq = createJiraClient(creds);
+    const jiraDownload = createJiraDownloader(creds);
+    const jiraUpload = createJiraUploader(creds);
 
-    registerReadTools(server, jiraReq);
-    registerWriteTools(server, jiraReq, creds.baseUrl);
+    registerReadTools(server, jiraReq, jiraDownload);
+    registerWriteTools(server, jiraReq, creds.baseUrl, jiraUpload);
 
     return server;
 }
@@ -81,15 +89,16 @@ async function runSse(): Promise<void> {
         }
 
         // ── SSE connection endpoint ───────────────────────────
-        // Clients connect here with a GET request.
-        // Pass credentials as query params (see credentialsFromQuery above).
         if (req.method === "GET" && url.pathname === "/sse") {
             const creds = credentialsFromQuery(url.searchParams);
             if (!creds) {
                 res.writeHead(401, { "Content-Type": "application/json" });
                 res.end(
                     JSON.stringify({
-                        error: "Missing JIRA credentials. Provide jiraUrl, jiraToken (and optionally jiraEmail) as query parameters, or set JIRA_BASE_URL / JIRA_API_TOKEN in .env on the server.",
+                        error:
+                            "Missing JIRA credentials. Provide jiraUrl, jiraToken " +
+                            "(and optionally jiraEmail) as query parameters, or set " +
+                            "JIRA_BASE_URL / JIRA_API_TOKEN in .env on the server.",
                     })
                 );
                 return;
@@ -149,9 +158,9 @@ async function runSse(): Promise<void> {
             `JIRA MCP server running in SSE mode\n` +
             `  SSE endpoint : http://${displayHost}:${port}/sse\n` +
             `\n` +
-            `  ── Per-user credentials (embed in SSE URL) ──────────────────────\n` +
-            `  With your own JIRA: http://${displayHost}:${port}/sse?jiraUrl=https://your.atlassian.net&jiraEmail=you@co.com&jiraToken=YOUR_TOKEN\n` +
-            `  Server/DC (PAT):    http://${displayHost}:${port}/sse?jiraUrl=https://jira.co.com&jiraToken=YOUR_PAT\n` +
+            `  ── Per-user credentials (embed in SSE URL) ─────────────────────\n` +
+            `  Cloud:      http://${displayHost}:${port}/sse?jiraUrl=https://your.atlassian.net&jiraEmail=you@co.com&jiraToken=TOKEN\n` +
+            `  Server/DC:  http://${displayHost}:${port}/sse?jiraUrl=https://jira.co.com&jiraToken=PAT\n` +
             `\n` +
             `  POST endpoint: http://${displayHost}:${port}/messages\n` +
             `  Health check : http://${displayHost}:${port}/health\n`

@@ -1,6 +1,12 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { jiraRequest as defaultJiraRequest, JiraRequestFn } from "../jira/client";
+import * as fs from "fs";
+import * as path from "path";
+import {
+    jiraRequest as defaultJiraRequest,
+    JiraRequestFn,
+    JiraUploadFn,
+} from "../jira/client";
 import { JiraIssue } from "../jira/types";
 
 /**
@@ -12,7 +18,8 @@ import { JiraIssue } from "../jira/types";
 export function registerWriteTools(
     server: McpServer,
     jiraReq?: JiraRequestFn,
-    baseUrl?: string
+    baseUrl?: string,
+    jiraUpload?: JiraUploadFn
 ): void {
     const jiraRequest: JiraRequestFn = jiraReq ?? defaultJiraRequest;
     const jiraBaseUrl = (baseUrl ?? process.env.JIRA_BASE_URL ?? "").replace(/\/+$/, "");
@@ -562,6 +569,118 @@ export function registerWriteTools(
                                 success: true,
                                 deleted: issue_key,
                                 subtasks_deleted: delete_subtasks,
+                            },
+                            null,
+                            2
+                        ),
+                    },
+                ],
+            };
+        }
+    );
+
+    // ── upload_attachment ──────────────────────────────────────────────────────
+    server.tool(
+        "upload_attachment",
+        [
+            "Upload a file as an attachment to a JIRA issue.",
+            "Provide either a local file path (file_path) or a base64-encoded string (base64_content) with a filename.",
+            "The file will appear in the JIRA issue's Attachments section.",
+        ].join(" "),
+        {
+            issue_key: z.string().describe("The JIRA issue key, e.g. PROJ-123"),
+            file_path: z
+                .string()
+                .optional()
+                .describe("Absolute path to the local file to upload, e.g. /tmp/report.pdf"),
+            base64_content: z
+                .string()
+                .optional()
+                .describe("Base64-encoded file content (use when you already have the data in memory)"),
+            filename: z
+                .string()
+                .optional()
+                .describe("Filename to use for the attachment (required when using base64_content)"),
+            mime_type: z
+                .string()
+                .optional()
+                .describe('MIME type of the file, e.g. "application/pdf" or "image/png". Auto-detected when file_path is used.'),
+        },
+        async ({ issue_key, file_path, base64_content, filename, mime_type }) => {
+            if (!jiraUpload) {
+                throw new Error(
+                    "Attachment upload requires per-session credentials. " +
+                    "Connect via SSE with jiraUrl, jiraEmail, and jiraToken query parameters."
+                );
+            }
+
+            let fileBuffer: Buffer;
+            let resolvedFilename: string;
+            let resolvedMime = mime_type ?? "application/octet-stream";
+
+            if (file_path) {
+                // Read from local filesystem
+                if (!fs.existsSync(file_path)) {
+                    throw new Error(`File not found: ${file_path}`);
+                }
+                fileBuffer = fs.readFileSync(file_path);
+                resolvedFilename = filename ?? path.basename(file_path);
+
+                // Simple MIME type guess by extension
+                if (!mime_type) {
+                    const ext = path.extname(file_path).toLowerCase();
+                    const MIME_MAP: Record<string, string> = {
+                        ".pdf": "application/pdf",
+                        ".png": "image/png",
+                        ".jpg": "image/jpeg",
+                        ".jpeg": "image/jpeg",
+                        ".gif": "image/gif",
+                        ".txt": "text/plain",
+                        ".csv": "text/csv",
+                        ".json": "application/json",
+                        ".xml": "application/xml",
+                        ".doc": "application/msword",
+                        ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                        ".xls": "application/vnd.ms-excel",
+                        ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        ".zip": "application/zip",
+                        ".log": "text/plain",
+                    };
+                    resolvedMime = MIME_MAP[ext] ?? "application/octet-stream";
+                }
+            } else if (base64_content) {
+                if (!filename) {
+                    throw new Error(
+                        "filename is required when uploading via base64_content."
+                    );
+                }
+                fileBuffer = Buffer.from(base64_content, "base64");
+                resolvedFilename = filename;
+            } else {
+                throw new Error(
+                    "Provide either file_path (local path) or base64_content + filename."
+                );
+            }
+
+            const created = await jiraUpload(
+                issue_key,
+                resolvedFilename,
+                fileBuffer,
+                resolvedMime
+            );
+
+            return {
+                content: [
+                    {
+                        type: "text" as const,
+                        text: JSON.stringify(
+                            {
+                                success: true,
+                                issue_key,
+                                uploaded_filename: resolvedFilename,
+                                size_bytes: fileBuffer.length,
+                                url: browseUrl(issue_key),
+                                attachments_created: created,
                             },
                             null,
                             2

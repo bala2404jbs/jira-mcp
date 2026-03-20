@@ -1,3 +1,17 @@
+export interface JiraAttachment {
+    id: string;
+    filename: string;
+    mimeType: string;
+    /** File size in bytes */
+    size: number;
+    created: string;
+    author: { displayName: string; emailAddress?: string };
+    /** Authenticated download URL for the attachment content */
+    content: string;
+    /** Thumbnail URL (only for image attachments) */
+    thumbnail?: string;
+}
+
 export interface JiraIssue {
     id: string;
     key: string;
@@ -15,6 +29,7 @@ export interface JiraIssue {
         labels?: string[];
         created?: string;
         updated?: string;
+        attachment?: JiraAttachment[];
         comment?: {
             comments: JiraComment[];
             total: number;

@@ -1,12 +1,17 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { jiraRequest as defaultJiraRequest, JiraRequestFn } from "../jira/client";
+import {
+    jiraRequest as defaultJiraRequest,
+    JiraRequestFn,
+    JiraDownloadFn,
+} from "../jira/client";
 import {
     JiraIssue,
     JiraSearchResult,
     JiraProject,
     JiraTransition,
     JiraComment,
+    JiraAttachment,
 } from "../jira/types";
 
 /**
@@ -44,7 +49,11 @@ const getTransitionsSchema = {
     issue_key: z.string().describe("The JIRA issue key, e.g. PROJ-123"),
 };
 
-export function registerReadTools(server: McpServer, jiraReq?: JiraRequestFn): void {
+export function registerReadTools(
+    server: McpServer,
+    jiraReq?: JiraRequestFn,
+    jiraDownload?: JiraDownloadFn
+): void {
     const jiraRequest: JiraRequestFn = jiraReq ?? defaultJiraRequest;
     // ── get_issue ──────────────────────────────────────────────────────────────
     server.tool(
@@ -401,6 +410,144 @@ export function registerReadTools(server: McpServer, jiraReq?: JiraRequestFn): v
                     {
                         type: "text" as const,
                         text: JSON.stringify({ total: result.length, fields: result }, null, 2),
+                    },
+                ],
+            };
+        }
+    );
+
+    // ── list_attachments ───────────────────────────────────────────────────────
+    server.tool(
+        "list_attachments",
+        "List all attachments on a JIRA issue. Returns metadata: id, filename, MIME type, size (bytes), author, and upload date.",
+        {
+            issue_key: z.string().describe("The JIRA issue key, e.g. PROJ-123"),
+        },
+        async ({ issue_key }) => {
+            const issue = await jiraRequest<JiraIssue>(
+                "GET",
+                `/issue/${issue_key}?fields=attachment`
+            );
+
+            const attachments: JiraAttachment[] = issue.fields?.attachment ?? [];
+
+            const result = attachments.map((a) => ({
+                id: a.id,
+                filename: a.filename,
+                mimeType: a.mimeType,
+                size_bytes: a.size,
+                size_human: a.size > 1_048_576
+                    ? `${(a.size / 1_048_576).toFixed(1)} MB`
+                    : a.size > 1024
+                        ? `${(a.size / 1024).toFixed(1)} KB`
+                        : `${a.size} B`,
+                author: a.author.displayName,
+                created: a.created,
+                download_id: a.id,
+            }));
+
+            return {
+                content: [
+                    {
+                        type: "text" as const,
+                        text: JSON.stringify(
+                            {
+                                total: result.length,
+                                hint: "Use get_attachment_content with the download_id to retrieve file contents.",
+                                attachments: result,
+                            },
+                            null,
+                            2
+                        ),
+                    },
+                ],
+            };
+        }
+    );
+
+    // ── get_attachment_content ─────────────────────────────────────────────────
+    server.tool(
+        "get_attachment_content",
+        [
+            "Download the content of a JIRA attachment via the authenticated server proxy.",
+            "Text files (txt, csv, json, xml, log, md, yaml, html) are returned as plain text.",
+            "Binary files (images, PDFs, Office docs, etc.) are returned as a base64-encoded string.",
+            "Use list_attachments first to get the attachment ID.",
+        ].join(" "),
+        {
+            issue_key: z.string().describe("The JIRA issue key, e.g. PROJ-123"),
+            attachment_id: z.string().describe("The attachment ID from list_attachments"),
+        },
+        async ({ issue_key, attachment_id }) => {
+            // Step 1: get the authenticated download URL from the attachment metadata
+            const issue = await jiraRequest<JiraIssue>(
+                "GET",
+                `/issue/${issue_key}?fields=attachment`
+            );
+
+            const attachments: JiraAttachment[] = issue.fields?.attachment ?? [];
+            const attachment = attachments.find((a) => a.id === attachment_id);
+
+            if (!attachment) {
+                throw new Error(
+                    `Attachment ${attachment_id} not found on issue ${issue_key}. ` +
+                    `Use list_attachments to see valid IDs.`
+                );
+            }
+
+            // Step 2: download via authenticated proxy
+            if (!jiraDownload) {
+                throw new Error(
+                    "Attachment download is not available in stdio mode without JIRA credentials configured on the server."
+                );
+            }
+
+            const { data, mimeType } = await jiraDownload(attachment.content);
+
+            // Text-based MIME types → return as plain text
+            const TEXT_TYPES = [
+                "text/", "application/json", "application/xml",
+                "application/yaml", "application/x-yaml",
+            ];
+            const isText = TEXT_TYPES.some((t) => mimeType.startsWith(t)) ||
+                /\.(txt|csv|json|xml|log|md|yaml|yml|html|htm|css|js|ts)$/i.test(attachment.filename);
+
+            if (isText) {
+                return {
+                    content: [
+                        {
+                            type: "text" as const,
+                            text: JSON.stringify(
+                                {
+                                    filename: attachment.filename,
+                                    mimeType,
+                                    size_bytes: data.length,
+                                    content: data.toString("utf-8"),
+                                },
+                                null,
+                                2
+                            ),
+                        },
+                    ],
+                };
+            }
+
+            // Binary → base64
+            return {
+                content: [
+                    {
+                        type: "text" as const,
+                        text: JSON.stringify(
+                            {
+                                filename: attachment.filename,
+                                mimeType,
+                                size_bytes: data.length,
+                                encoding: "base64",
+                                content: data.toString("base64"),
+                            },
+                            null,
+                            2
+                        ),
                     },
                 ],
             };
