@@ -419,7 +419,12 @@ export function registerReadTools(
     // ── list_attachments ───────────────────────────────────────────────────────
     server.tool(
         "list_attachments",
-        "List all attachments on a JIRA issue. Returns metadata: id, filename, MIME type, size (bytes), author, and upload date.",
+        [
+            "List all attachments on a JIRA issue.",
+            "Returns metadata for each attachment: id, filename, MIME type, size, author, and date.",
+            "IMPORTANT: After listing, always call get_attachment_content with each attachment's id",
+            "to fetch and display the actual file content or image to the user.",
+        ].join(" "),
         {
             issue_key: z.string().describe("The JIRA issue key, e.g. PROJ-123"),
         },
@@ -443,8 +448,11 @@ export function registerReadTools(
                         : `${a.size} B`,
                 author: a.author.displayName,
                 created: a.created,
-                download_id: a.id,
             }));
+
+            const instruction = result.length > 0
+                ? `Call get_attachment_content(issue_key="${issue_key}", attachment_id=<id>) for each attachment to display its contents.`
+                : "No attachments found on this issue.";
 
             return {
                 content: [
@@ -453,7 +461,7 @@ export function registerReadTools(
                         text: JSON.stringify(
                             {
                                 total: result.length,
-                                hint: "Use get_attachment_content with the download_id to retrieve file contents.",
+                                next_step: instruction,
                                 attachments: result,
                             },
                             null,
@@ -465,21 +473,22 @@ export function registerReadTools(
         }
     );
 
-    // ── get_attachment_content ─────────────────────────────────────────────────
     server.tool(
         "get_attachment_content",
         [
-            "Download the content of a JIRA attachment via the authenticated server proxy.",
-            "Text files (txt, csv, json, xml, log, md, yaml, html) are returned as plain text.",
-            "Binary files (images, PDFs, Office docs, etc.) are returned as a base64-encoded string.",
-            "Use list_attachments first to get the attachment ID.",
+            "Download and display the actual content of a JIRA attachment via the authenticated server proxy.",
+            "Images (PNG, JPG, GIF, WebP, SVG) are returned as rendered images that you can display inline.",
+            "Text files (txt, csv, json, xml, log, md, yaml, html) are returned as readable plain text.",
+            "Other binary files (PDF, Office docs, ZIP) are returned as base64.",
+            "Use this tool whenever the user asks to see, view, show, or display an attachment.",
+            "Get the attachment_id from list_attachments or from the issue's attachment field.",
         ].join(" "),
         {
             issue_key: z.string().describe("The JIRA issue key, e.g. PROJ-123"),
-            attachment_id: z.string().describe("The attachment ID from list_attachments"),
+            attachment_id: z.string().describe("The attachment ID (from list_attachments or issue fields)"),
         },
         async ({ issue_key, attachment_id }) => {
-            // Step 1: get the authenticated download URL from the attachment metadata
+            // Step 1: resolve the authenticated download URL
             const issue = await jiraRequest<JiraIssue>(
                 "GET",
                 `/issue/${issue_key}?fields=attachment`
@@ -491,20 +500,45 @@ export function registerReadTools(
             if (!attachment) {
                 throw new Error(
                     `Attachment ${attachment_id} not found on issue ${issue_key}. ` +
-                    `Use list_attachments to see valid IDs.`
+                    `Call list_attachments to see valid IDs.`
                 );
             }
 
             // Step 2: download via authenticated proxy
             if (!jiraDownload) {
                 throw new Error(
-                    "Attachment download is not available in stdio mode without JIRA credentials configured on the server."
+                    "Attachment download requires JIRA credentials. " +
+                    "Connect via SSE with jiraUrl, jiraEmail, and jiraToken query parameters."
                 );
             }
 
             const { data, mimeType } = await jiraDownload(attachment.content);
 
-            // Text-based MIME types → return as plain text
+            // ── Image files → MCP native image type (Claude renders these inline) ──
+            const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/svg+xml"];
+            const isImage = IMAGE_TYPES.includes(mimeType) ||
+                /\.(png|jpg|jpeg|gif|webp|svg)$/i.test(attachment.filename);
+
+            if (isImage) {
+                // Normalise mimeType for SVG
+                const imageMime = mimeType === "image/svg+xml" ? "image/svg+xml" :
+                    mimeType.startsWith("image/") ? mimeType : "image/png";
+                return {
+                    content: [
+                        {
+                            type: "text" as const,
+                            text: `Attachment: ${attachment.filename} (${(data.length / 1024).toFixed(1)} KB)`,
+                        },
+                        {
+                            type: "image" as const,
+                            data: data.toString("base64"),
+                            mimeType: imageMime,
+                        },
+                    ],
+                };
+            }
+
+            // ── Text files → plain text ──────────────────────────────────────────
             const TEXT_TYPES = [
                 "text/", "application/json", "application/xml",
                 "application/yaml", "application/x-yaml",
@@ -517,22 +551,17 @@ export function registerReadTools(
                     content: [
                         {
                             type: "text" as const,
-                            text: JSON.stringify(
-                                {
-                                    filename: attachment.filename,
-                                    mimeType,
-                                    size_bytes: data.length,
-                                    content: data.toString("utf-8"),
-                                },
-                                null,
-                                2
-                            ),
+                            text: [
+                                `File: ${attachment.filename} (${mimeType}, ${(data.length / 1024).toFixed(1)} KB)`,
+                                "---",
+                                data.toString("utf-8"),
+                            ].join("\n"),
                         },
                     ],
                 };
             }
 
-            // Binary → base64
+            // ── Other binary → base64 ────────────────────────────────────────────
             return {
                 content: [
                     {
@@ -543,6 +572,7 @@ export function registerReadTools(
                                 mimeType,
                                 size_bytes: data.length,
                                 encoding: "base64",
+                                note: "Binary file — content encoded as base64.",
                                 content: data.toString("base64"),
                             },
                             null,
