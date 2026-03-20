@@ -58,14 +58,35 @@ export function registerReadTools(
     // ── get_issue ──────────────────────────────────────────────────────────────
     server.tool(
         "get_issue",
-        "Fetch a single JIRA issue by its key (e.g. PROJ-123). Returns summary, status, description, assignee, priority, labels, and more.",
+        [
+            "Fetch a single JIRA issue by its key (e.g. PROJ-123).",
+            "Returns summary, status, description, assignee, priority, labels, attachments, and more.",
+            "If the issue has attachments, you MUST call get_attachment_content for each one to display them to the user.",
+        ].join(" "),
         getIssueSchema,
         async ({ issue_key }) => {
             const issue = await jiraRequest<JiraIssue>(
                 "GET",
-                `/issue/${issue_key}?expand=renderedFields`
+                `/issue/${issue_key}?expand=renderedFields&fields=summary,status,issuetype,priority,assignee,reporter,project,labels,created,updated,description,attachment`
             );
             const f = issue.fields;
+            const attachments = (f.attachment as JiraAttachment[] | undefined) ?? [];
+
+            const attachmentSummary = attachments.map((a) => ({
+                id: a.id,
+                filename: a.filename,
+                mimeType: a.mimeType,
+                size_human: a.size > 1_048_576
+                    ? `${(a.size / 1_048_576).toFixed(1)} MB`
+                    : a.size > 1024
+                        ? `${(a.size / 1024).toFixed(1)} KB`
+                        : `${a.size} B`,
+            }));
+
+            const nextStep = attachments.length > 0
+                ? `This issue has ${attachments.length} attachment(s). Call get_attachment_content(issue_key="${issue.key}", attachment_id=<id>) for each one to display their contents to the user.`
+                : undefined;
+
             return {
                 content: [
                     {
@@ -86,6 +107,8 @@ export function registerReadTools(
                                 created: f.created,
                                 updated: f.updated,
                                 description: f.description,
+                                attachments: attachmentSummary,
+                                ...(nextStep ? { next_step: nextStep } : {}),
                             },
                             null,
                             2
